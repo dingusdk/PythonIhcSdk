@@ -41,6 +41,12 @@ class IHCController:
         self._newnotifyids = []
         self._project = None
         self._mutex = threading.Lock()
+        # Seconds between the checks for a new project on the controller,
+        # see _check_project_download()
+        self.projectcheckinterval = 30
+        self._projectinfo = None
+        self._projectchecked = 0.0
+        self._resubscribe = False
 
     @staticmethod
     def is_ihc_controller(url: str) -> bool:
@@ -212,9 +218,57 @@ class IHCController:
                     continue
                 for ihcid, value in changes:
                     self._dispatch(ihcid, value)
+                self._check_project_download()
             except Exception:
                 _LOGGER.exception("Exception in notify thread")
                 self.re_authenticate(notify=True)
+
+    def _check_project_download(self) -> None:
+        """
+        Enable the notifications again after a project download.
+
+        When a project is downloaded to the controller (from IHC Visual) and the
+        controller is not restarted afterwards, it forgets the notifications
+        that were enabled, but the login stays valid. The long poll keeps
+        returning an empty list, so no request fails, nothing triggers a
+        re-authenticate, and no changes are received until the application is
+        restarted.
+
+        A download changes the project info (revision and last modified), so
+        this is checked from the notify thread. When it has changed, the
+        notifications are enabled again as soon as the controller is ready.
+        The controller then sends the current values, so a change made in the
+        meantime is not lost.
+        """
+        if not self._resubscribe:
+            now = time.monotonic()
+            if (
+                self._projectinfo is not None
+                and now - self._projectchecked < self.projectcheckinterval
+            ):
+                return
+            self._projectchecked = now
+            info = self.client.get_project_info()
+            if not info:
+                return
+            unchanged = self._projectinfo is None or info == self._projectinfo
+            self._projectinfo = info
+            if unchanged:
+                return
+            _LOGGER.debug("A new project was downloaded to the ihc controller")
+            self._resubscribe = True
+
+        # The controller is in the initialize state while it loads the project
+        if self.client.get_state() != IHCSTATE_READY:
+            return
+        with self._mutex:
+            if self._ihcevents and not self.client.enable_runtime_notifications(
+                self._ihcevents.keys()
+            ):
+                # Keep _resubscribe set, and try again after the next long poll
+                return
+        _LOGGER.debug("Notifications enabled again after the project download")
+        self._resubscribe = False
 
     def _dispatch(self, ihcid: int, value: Any) -> None:
         """Call the callbacks of a resource if its value changed."""
